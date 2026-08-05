@@ -1,0 +1,7 @@
+*.nc
+*.mp4
+*.gif
+*_raw.gif
+.ipynb_checkpoints/
+__pycache__/
+*.png

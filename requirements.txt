@@ -15,3 +15,5 @@ cdasws
 spacepy
 cdflib
 xarray
+netCDF4
+imageio-ffmpeg

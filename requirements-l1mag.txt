@@ -1,0 +1,19 @@
+# Dependencies for the standalone command-line tool `l1mag.py`.
+#
+#   pip install -r requirements-l1mag.txt
+#   python l1mag.py /path/to/L2/files 2026-07-25 2026-07-27
+#
+# This is a strict subset of the project's requirements.txt: no Jupyter,
+# no widgets, no CDAWeb client. `l1mag.py` needs no other project file.
+
+numpy
+scipy               # interp1d, used by the velocity interpolation
+matplotlib          # plotting and the animation writers
+Pillow              # GIF quantisation
+netCDF4             # reads the Level-2 .nc files
+sunpy               # GSE -> HGI coordinate frames
+astropy             # time handling and the built-in ephemeris (used offline)
+
+# Optional. Only needed for MP4 output, and only if the system ffmpeg lacks an
+# H.264 encoder - which is common. GIF, PNG and CSV output never use ffmpeg.
+imageio-ffmpeg

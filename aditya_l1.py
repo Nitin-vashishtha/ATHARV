@@ -211,6 +211,33 @@ def load_mag_l2(paths, apply_quality_flag=True, drop_incomplete=True,
     return result
 
 
+def file_time_coverage(path):
+    """
+    First and last timestamp in an L2 file, without reading the bulk data.
+
+    Lets a caller skip files that fall outside a requested interval.  An ISSDC
+    archive holds one file per day, so plotting a single hour out of a year
+    should not mean reading 365 files.
+
+    Parameters
+    ----------
+    path : str
+
+    Returns
+    -------
+    tuple of datetime
+        (first, last) as naive UTC datetimes.
+    """
+    dataset = _open_dataset(path)
+    try:
+        first = float(dataset['time'][0])
+        last = float(dataset['time'][-1])
+    finally:
+        dataset.close()
+    return (_UNIX_EPOCH + _dt.timedelta(seconds=first),
+            _UNIX_EPOCH + _dt.timedelta(seconds=last))
+
+
 def _resolve_paths(paths):
     """Expand a path / glob / directory / list into a sorted list of files."""
     if isinstance(paths, (str, os.PathLike)):
@@ -685,10 +712,17 @@ def load_aditya_l1(paths, t_start=None, t_end=None, frame_method='exact',
     B_gse = data['B_gse']
     r_gse = data['r_gse']
 
-    # Clip before the (relatively costly) coordinate work
+    # Clip before the (relatively costly) coordinate work.
+    # Accept ISO strings as well as datetimes, so callers (notebook cells,
+    # the CLI, other scripts) can pass whichever is natural.
+    t_start = parse_iso(t_start)
+    t_end = parse_iso(t_end)
+
     if t_start is not None or t_end is not None:
-        lo = _as_utc_naive([t_start])[0] if t_start is not None else times[0]
-        hi = _as_utc_naive([t_end])[0] if t_end is not None else times[-1]
+        lo = t_start if t_start is not None else times[0]
+        hi = t_end if t_end is not None else times[-1]
+        if lo > hi:
+            raise ValueError(f"t_start ({lo}) is after t_end ({hi}).")
         keep = np.array([lo <= t <= hi for t in times], dtype=bool)
         if not keep.any():
             raise ValueError(

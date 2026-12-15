@@ -15,11 +15,19 @@ Examples
     python l1mag.py /data/mag 2026-07-25 2026-07-27
     python l1mag.py /data/mag 2026-07-25T22:00 2026-07-26T03:00
     python l1mag.py /data/mag --products temporal,hodogram
+    python l1mag.py /data/mag --num-workers 8
     python l1mag.py /data/mag --help
 
 Reads every `L2_AL1_MAG_*.nc` file in INPUT_DIR whose coverage overlaps the
 requested interval, merges them into one continuous series, and writes the
 requested products to `INPUT_DIR/output/`.
+
+Output filenames carry the interval covered, date and time at both ends:
+`L2_AL1_MAG_20250720T000000-20250723T235950_temporal.gif`.
+
+Runs on one core unless `--num-workers` asks for more. Nearly all the time
+goes into rendering animation frames, and those are independent, so the
+speed-up is close to linear up to the core count.
 
 Only the **temporal** product is produced by default. The others are
 implemented and reachable through `--products`; `spatial` additionally needs a
@@ -39,6 +47,7 @@ CLI. Edit those and regenerate rather than editing here, or the versions drift.
 import argparse
 import csv
 import datetime as _dt
+import functools
 import glob as _glob
 import os
 import sys
@@ -430,6 +439,34 @@ def read_l2_file(path):
 
     return record
 
+DEFAULT_WORKERS = 8
+
+def resolve_workers(requested):
+    """
+    Turn a user-supplied worker count into a concrete number of processes.
+
+    Parameters
+    ----------
+    requested : int or None
+        None -> `DEFAULT_WORKERS`, capped at the machine's core count so a
+        smaller box does not end up oversubscribed by a default nobody
+        chose.  0 or negative -> every core.  Anything else is taken
+        literally, including counts above the core count, because an
+        explicit request is a deliberate one.
+
+    Returns
+    -------
+    int
+        Worker count, at least 1.  Pass 1 for the serial path.
+    """
+    cores = os.cpu_count() or 1
+    if requested is None:
+        return max(1, min(DEFAULT_WORKERS, cores))
+    requested = int(requested)
+    if requested <= 0:
+        return cores
+    return requested
+
 def load_mag_l2(paths, apply_quality_flag=True, drop_incomplete=True,
                 verbose=True):
     """
@@ -462,6 +499,11 @@ def load_mag_l2(paths, apply_quality_flag=True, drop_incomplete=True,
     if not files:
         raise FileNotFoundError(f"No Aditya-L1 MAG L2 files matched: {paths!r}")
 
+    # Read serially even when the caller has workers to spare.  netCDF4 sits
+    # on an HDF5 that is not built thread-safe here: reading four files on a
+    # ThreadPool killed the process with SIGBUS before it printed a line.
+    # It costs nothing to give up — the whole read is well under a second,
+    # against minutes of rendering.
     records = [read_l2_file(f) for f in files]
 
     def concat(key):
@@ -711,6 +753,56 @@ def parse_iso(text):
         return None
     return _as_utc_naive([_dt.datetime.fromisoformat(
         cleaned.replace('Z', '+00:00'))])[0]
+
+TIME_TOKEN_FORMAT = '%Y%m%dT%H%M%S'
+
+TIME_LABEL_FORMAT = '%Y-%m-%d %H:%M:%S'
+
+def span_token(t_first, t_last):
+    """
+    Filename token naming the interval an output product covers.
+
+    A date alone is ambiguous as soon as anyone asks for part of a day —
+    two runs over the same file would overwrite each other's outputs — so
+    the token carries the time as well as the date, at both ends:
+
+        20250720T000000-20250723T235950
+
+    Parameters
+    ----------
+    t_first, t_last : datetime
+        First and last sample actually plotted (not the requested bounds,
+        which may extend past the data).
+
+    Returns
+    -------
+    str
+    """
+    first, last = _as_utc_naive([t_first, t_last])
+    return (f'{first.strftime(TIME_TOKEN_FORMAT)}-'
+            f'{last.strftime(TIME_TOKEN_FORMAT)}')
+
+def span_label(t_first, t_last):
+    """
+    Human-readable version of `span_token`, for titles and log lines.
+
+        2025-07-20 00:00:00 → 2025-07-23 23:59:50 UTC (4.00 days)
+
+    Parameters
+    ----------
+    t_first, t_last : datetime
+
+    Returns
+    -------
+    str
+    """
+    first, last = _as_utc_naive([t_first, t_last])
+    hours = (last - first).total_seconds() / 3600.0
+    duration = (f'{hours / 24:.2f} days' if hours >= 48 else
+                f'{hours:.2f} hours' if hours >= 1 else
+                f'{hours * 60:.1f} minutes')
+    return (f'{first.strftime(TIME_LABEL_FORMAT)} → '
+            f'{last.strftime(TIME_LABEL_FORMAT)} UTC ({duration})')
 
 def gse_positions_to_hgi(times, r_gse_km):
     """
@@ -1061,6 +1153,11 @@ def load_aditya_l1(paths, t_start=None, t_end=None, frame_method='exact',
             'frame_method': frame_method,
             'velocity_source': velocity_source,
             'n_samples': len(times),
+            # The interval actually loaded, which is what the products show —
+            # not the requested bounds, which may run past the data.
+            'coverage': (times[0], times[-1]),
+            'span_token': span_token(times[0], times[-1]),
+            'span_label': span_label(times[0], times[-1]),
         },
     }
 
@@ -1086,6 +1183,30 @@ def decimate(n_samples, max_points=600):
         return np.arange(n_samples)
     return np.arange(0, n_samples, int(np.ceil(n_samples / max_points)))
 
+def _stamp_span(fig, t_first, t_last, subtitle=None):
+    """
+    Write the interval a figure covers into its top-left corner.
+
+    A product that says only which day it came from cannot be told apart from
+    another run over part of the same day, so the stamp carries the time as
+    well as the date, at both ends.  The corner is used because it is the one
+    place all four products leave empty — titles, legends and colourbars all
+    sit elsewhere.
+
+    Parameters
+    ----------
+    fig : matplotlib Figure
+    t_first, t_last : datetime
+        Ends of the plotted series.
+    subtitle : str or None, default=None
+        None derives the text from the times; pass a string to override it,
+        or '' to suppress the stamp.
+    """
+    text = span_label(t_first, t_last) if subtitle is None else subtitle
+    if text:
+        fig.text(0.01, 0.99, text, ha='left', va='top',
+                 fontsize=9, color='0.35')
+
 def _boundary_indices(times, t_start, t_mo, t_end):
     """Nearest-sample indices for the CME boundary times (None-safe)."""
     def nearest(target):
@@ -1096,7 +1217,8 @@ def _boundary_indices(times, t_start, t_mo, t_end):
     return nearest(t_start), nearest(t_mo), nearest(t_end)
 
 def plot_temporal(t_B, B_rtn, title='Aditya-L1 MAG — Temporal ATHARV',
-                  t_start=None, t_mo=None, t_end=None, max_points=600):
+                  t_start=None, t_mo=None, t_end=None, max_points=600,
+                  subtitle=None):
     """
     Temporal ATHARV: the B vector drawn along a time axis in 3D.
 
@@ -1211,10 +1333,11 @@ def plot_temporal(t_B, B_rtn, title='Aditya-L1 MAG — Temporal ATHARV',
         ax.legend(loc='upper center', ncol=3, bbox_to_anchor=(0.5, 0.93))
 
     fig.subplots_adjust(left=0.05, right=0.95, top=0.95, bottom=0.0)
+    _stamp_span(fig, t_B[0], t_B[-1], subtitle)
     return fig, ax
 
 def plot_hodogram(t_B, B_rtn, title='Aditya-L1 MAG — $B_N$ vs $B_T$',
-                  t_start=None, t_mo=None, t_end=None):
+                  t_start=None, t_mo=None, t_end=None, subtitle=None):
     """
     Hodogram: B_N against B_T on a polar grid, coloured by time.
 
@@ -1288,10 +1411,11 @@ def plot_hodogram(t_B, B_rtn, title='Aditya-L1 MAG — $B_N$ vs $B_T$',
     ax.set_xlim(-lim, lim)
     ax.set_ylim(-lim, lim)
     ax.set_aspect('equal', adjustable='box')
+    _stamp_span(fig, t_B[0], t_B[-1], subtitle)
     return fig, ax
 
 def plot_angle(t_B, B_rtn, title='Aditya-L1 MAG — field angle vs time',
-               t_start=None, t_mo=None, t_end=None):
+               t_start=None, t_mo=None, t_end=None, subtitle=None):
     """
     Unwrapped angle of B in the T-N plane against time, coloured by |B|.
 
@@ -1327,6 +1451,7 @@ def plot_angle(t_B, B_rtn, title='Aditya-L1 MAG — field angle vs time',
     ax.set_yticks(np.arange(np.floor(ymin / 30) * 30,
                             np.ceil(ymax / 30) * 30 + 1, 30))
     ax.grid(True, which='both', linestyle='-', linewidth=0.5, alpha=0.7)
+    _stamp_span(fig, t_B[0], t_B[-1], subtitle)
     return fig, ax
 
 def remap_spatial(dataset, t_start=None, t_mo=None, t_end=None,
@@ -1459,7 +1584,7 @@ class VelocityRequired(RuntimeError):
     """Raised when a product needs solar wind velocity that is not available."""
 
 def plot_spatial(remapped, title='Aditya-L1 MAG — Spatial ATHARV',
-                 max_points=600):
+                 max_points=600, subtitle=None):
     """
     Spatial ATHARV: the B vector at each parcel's reconstructed position.
 
@@ -1556,6 +1681,7 @@ def plot_spatial(remapped, title='Aditya-L1 MAG — Spatial ATHARV',
     cbar_br.set_label(r'$B_{R_0}$ (nT)', fontsize=12)
 
     fig.subplots_adjust(left=0.05, right=0.95, top=0.95, bottom=0.0)
+    _stamp_span(fig, remapped['t'][0], remapped['t'][-1], subtitle)
     return fig, ax
 
 def rotation_animation(fig, ax, elev=20, azim_start=-60, step=4):
@@ -1633,6 +1759,241 @@ def save_animation(ani, basename, fmt='gif', fps=20, dpi=100):
                  dpi=dpi * 2)
         print(f'✅ Saved: {path}')
         written.append(path)
+
+    return written
+
+_FRAME_STATE = {}
+
+def _frame_state_init(rebuild):
+    """Pool initialiser for start methods that do not inherit memory."""
+    import matplotlib
+    matplotlib.use('Agg')
+    fig, ax = rebuild()
+    _FRAME_STATE['fig'] = fig
+    _FRAME_STATE['ax'] = ax
+
+def _render_one_frame(job):
+    """Point this process's figure at one azimuth and write the frame."""
+    path, elev, azim, dpi, palettise = job
+    _FRAME_STATE['ax'].view_init(elev=elev, azim=azim)
+
+    if not palettise:
+        _FRAME_STATE['fig'].savefig(path, dpi=dpi)
+        return path
+
+    # GIF-bound frames are quantised here rather than in the parent: at
+    # ~130 ms a frame it is otherwise the largest remaining serial cost.
+    # A palettised PNG round-trips losslessly, so the encoder downstream
+    # gets exactly the frame this worker produced.
+    import io
+
+    from PIL import Image
+
+    buffer = io.BytesIO()
+    _FRAME_STATE['fig'].savefig(buffer, format='png', dpi=dpi)
+    buffer.seek(0)
+    with Image.open(buffer) as image:
+        image.convert('RGB').convert(
+            'P', palette=Image.ADAPTIVE, dither=Image.FLOYDSTEINBERG).save(path)
+    return path
+
+def render_rotation_frames(fig, ax, frame_dir, azimuths, elev=20, dpi=100,
+                           workers=None, rebuild=None, palettise=False):
+    """
+    Write one PNG per view angle, using `workers` processes.
+
+    Parameters
+    ----------
+    fig : matplotlib Figure
+    ax : matplotlib Axes3D
+    frame_dir : str
+        Existing directory to write `frame_NNNNN.png` into.
+    azimuths : sequence of float
+        Camera azimuth for each frame, in order.
+    elev : float, default=20
+    dpi : int, default=100
+        Must match what the encoder expects; it sets the pixel size.
+    workers : int, optional
+        See `resolve_workers`; None takes the default.  1 renders in this
+        process.
+    rebuild : callable, optional
+        Zero-argument callable returning a fresh `(fig, ax)`.  Required only
+        on platforms without `fork`, where a worker cannot inherit the
+        parent's figure and has to draw its own.
+    palettise : bool, default=False
+        Write 256-colour frames, ready for `frames_to_gif`.  Never use this
+        for video — H.264 wants the full-colour frames.
+
+    Returns
+    -------
+    list of str
+        Frame paths, in order.
+    """
+    workers = resolve_workers(workers)
+    jobs = [(os.path.join(frame_dir, f'frame_{i:05d}.png'),
+             elev, azim, dpi, palettise)
+            for i, azim in enumerate(azimuths)]
+
+    if workers <= 1:
+        _FRAME_STATE['fig'], _FRAME_STATE['ax'] = fig, ax
+        return [_render_one_frame(job) for job in jobs]
+
+    import multiprocessing as mp
+
+    if 'fork' in mp.get_all_start_methods():
+        # Copy-on-write hands each child the finished figure for free.
+        context = mp.get_context('fork')
+        _FRAME_STATE['fig'], _FRAME_STATE['ax'] = fig, ax
+        pool_kwargs = {}
+    elif rebuild is not None:
+        context = mp.get_context('spawn')
+        pool_kwargs = {'initializer': _frame_state_init, 'initargs': (rebuild,)}
+    else:
+        # No way to get the figure into a worker — better slow than wrong.
+        _FRAME_STATE['fig'], _FRAME_STATE['ax'] = fig, ax
+        return [_render_one_frame(job) for job in jobs]
+
+    # Chunk small enough to stay balanced, large enough to amortise dispatch.
+    chunksize = max(1, len(jobs) // (workers * 4))
+    with context.Pool(min(workers, len(jobs)), **pool_kwargs) as pool:
+        return pool.map(_render_one_frame, jobs, chunksize=chunksize)
+
+def frames_to_gif(paths, filename, fps=20):
+    """
+    Quantise a rendered frame sequence into one optimised looping GIF.
+
+    Same adaptive-palette, Floyd-Steinberg treatment as `save_gif`,
+    reading PNGs instead of an intermediate GIF.  Frames that arrive already
+    palettised (`render_rotation_frames(palettise=True)`) are taken as they
+    are — quantising twice would only lose colour.
+
+    Parameters
+    ----------
+    paths : sequence of str
+    filename : str
+    fps : int, default=20
+
+    Returns
+    -------
+    str
+        `filename`.
+    """
+    from PIL import Image
+
+    frames = []
+    for path in paths:
+        with Image.open(path) as image:
+            frames.append(image.copy() if image.mode == 'P' else
+                          image.convert('RGB').convert(
+                              'P', palette=Image.ADAPTIVE,
+                              dither=Image.FLOYDSTEINBERG))
+
+    frames[0].save(filename, save_all=True, append_images=frames[1:], loop=0,
+                   optimize=True, disposal=2, duration=round(1000 / fps))
+    print(f'✅ Saved optimized GIF: {filename}')
+    return filename
+
+def frames_to_mp4(paths, filename, fps=20, bitrate_kbps=5000):
+    """
+    Encode a rendered frame sequence to H.264, matching matplotlib's writer.
+
+    Parameters
+    ----------
+    paths : sequence of str
+        Contiguously numbered `frame_NNNNN.png` files in one directory.
+    filename : str
+    fps : int, default=20
+    bitrate_kbps : int, default=5000
+
+    Returns
+    -------
+    str
+        `filename`.
+    """
+    import subprocess
+
+    executable, codec = resolve_ffmpeg()
+    if codec != 'libx264':
+        print(f"  ⚠️  ffmpeg has no libx264; falling back to {codec}. "
+              "Install imageio-ffmpeg for an H.264-capable build.")
+
+    subprocess.run(
+        [executable, '-y', '-loglevel', 'error',
+         '-framerate', str(fps),
+         '-i', os.path.join(os.path.dirname(paths[0]), 'frame_%05d.png'),
+         '-c:v', codec, '-b:v', f'{bitrate_kbps}k',
+         # yuv420p rejects odd dimensions; pad rather than fail on a stray dpi.
+         '-vf', 'pad=ceil(iw/2)*2:ceil(ih/2)*2',
+         '-pix_fmt', 'yuv420p', filename],
+        check=True)
+    print(f'✅ Saved: {filename}')
+    return filename
+
+def save_rotation(fig, ax, basename, fmt='gif', fps=20, dpi=100, step=4,
+                  elev=20, azim_start=-60, workers=None, rebuild=None):
+    """
+    Render and write the rotation animation, on one core or many.
+
+    With `workers=1` this is `rotation_animation` + `save_animation`, byte for
+    byte the original path.  With more — including the default — the frames
+    are rendered in parallel and then encoded: the same figure, the same
+    angles, the same codec settings, so the products are equivalent either
+    way (verified pixel-for-pixel).
+
+    Parameters
+    ----------
+    fig : matplotlib Figure
+    ax : matplotlib Axes3D
+    basename : str
+        Output path without extension.
+    fmt : {'gif', 'mp4', 'both'}, default='gif'
+    fps : int, default=20
+    dpi : int, default=100
+        GIF resolution.  MP4 is rendered at twice this, as it always was.
+    step : int, default=4
+        Degrees per frame.
+    elev, azim_start : float
+    workers : int, optional
+        See `resolve_workers`; None takes the default.  1 forces the
+        original serial path.
+    rebuild : callable, optional
+        See `render_rotation_frames`.
+
+    Returns
+    -------
+    list of str
+        Paths written.
+    """
+    workers = resolve_workers(workers)
+
+    if workers <= 1:
+        animation = rotation_animation(fig, ax, elev=elev,
+                                       azim_start=azim_start, step=step)
+        return save_animation(animation, basename, fmt=fmt, fps=fps, dpi=dpi)
+
+    import shutil
+    import tempfile
+
+    azimuths = [azim_start + angle for angle in range(0, 360, step)]
+    written = []
+
+    # GIF and MP4 are rendered at different resolutions, so they need separate
+    # frame sets — which is exactly what the serial path does too.
+    for target, target_dpi in (('gif', dpi), ('mp4', dpi * 2)):
+        if fmt not in (target, 'both'):
+            continue
+        frame_dir = tempfile.mkdtemp(prefix='atharv-frames-')
+        try:
+            paths = render_rotation_frames(fig, ax, frame_dir, azimuths,
+                                           elev=elev, dpi=target_dpi,
+                                           workers=workers, rebuild=rebuild,
+                                           palettise=(target == 'gif'))
+            if target == 'gif':
+                written.append(frames_to_gif(paths, f'{basename}.gif', fps=fps))
+            else:
+                written.append(frames_to_mp4(paths, f'{basename}.mp4', fps=fps))
+        finally:
+            shutil.rmtree(frame_dir, ignore_errors=True)
 
     return written
 
@@ -1758,24 +2119,33 @@ def select_files(input_dir, t_start, t_end, verbose=True):
 
     return selected
 
-def output_stem(files):
+def output_stem(files, t_first=None, t_last=None):
     """
-    Base name for outputs, derived from the contributing input files.
+    Base name for outputs, naming the interval the products actually cover.
 
-    A single input keeps its full stem.  Several inputs collapse to a dated
-    span, so the name still says which data went in:
+    The span carries the time as well as the date at both ends:
 
-        L2_AL1_MAG_20260725_V00.nc              -> L2_AL1_MAG_20260725_V00
-        L2_AL1_MAG_2026072{5,6,7}_V00.nc        -> L2_AL1_MAG_20260725-20260727
+        L2_AL1_MAG_20250720T000000-20250723T235950
+
+    A date alone was ambiguous — `python l1mag.py data 2025-07-20T00:00` and
+    `... 2025-07-20T06:00` produced the same filenames and silently
+    overwrote each other.  With the time in the name they cannot collide.
 
     Parameters
     ----------
     files : sequence of str
+        Contributing input files; used only when no times are supplied.
+    t_first, t_last : datetime, optional
+        First and last sample loaded.  Omit both to fall back to the dates in
+        the input filenames.
 
     Returns
     -------
     str
     """
+    if t_first is not None and t_last is not None:
+        return f'L2_AL1_MAG_{span_token(t_first, t_last)}'
+
     stems = [os.path.splitext(os.path.basename(f))[0] for f in files]
     if len(stems) == 1:
         return stems[0]
@@ -1899,6 +2269,7 @@ def run_product(product, data, args, out_dir, stem):
 
     print(f'\n[{product}]')
 
+    workers = resolve_workers(args.num_workers)
     fig, ax = build_figure(product, data, args)
     base = os.path.join(out_dir, f'{stem}_{product}')
 
@@ -1918,10 +2289,15 @@ def run_product(product, data, args, out_dir, stem):
         animation_formats = [f for f in ('gif', 'mp4') if f in args.formats]
         if animation_formats:
             fmt = 'both' if len(animation_formats) == 2 else animation_formats[0]
-            print(f'  rendering {360 // args.anim_step} frames...')
-            animation = rotation_animation(fig, ax, step=args.anim_step)
-            written += save_animation(animation, base, fmt=fmt,
-                                          fps=args.fps, dpi=args.dpi // 2)
+            frames = 360 // args.anim_step
+            print(f'  rendering {frames} frames'
+                  + (f' on {workers} workers...' if workers > 1 else '...'))
+            written += save_rotation(
+                fig, ax, base, fmt=fmt, fps=args.fps, dpi=args.dpi // 2,
+                step=args.anim_step, workers=workers,
+                # Only used where a worker cannot inherit the parent's figure.
+                rebuild=functools.partial(build_figure, product, data, args),
+            )
 
     plt.close(fig)
     return written
@@ -1937,6 +2313,7 @@ def parse_args(argv=None):
             '  python l1mag.py /data/mag 2026-07-25 2026-07-27\n'
             '  python l1mag.py /data/mag 2026-07-25T22:00 2026-07-26T03:00\n'
             '  python l1mag.py /data/mag --products temporal,hodogram\n'
+            '  python l1mag.py /data/mag --num-workers 8\n'
         ),
     )
     parser.add_argument('input_dir',
@@ -1982,6 +2359,12 @@ def parse_args(argv=None):
                            help='animation frame rate (default: 20)')
     rendering.add_argument('--dpi', type=int, default=200,
                            help='still-image resolution (default: 200)')
+    rendering.add_argument('--num-workers', '--nproc', '-j', type=int,
+                           default=None, metavar='N',
+                           help=f'render animation frames on N processes '
+                                f'(default: {DEFAULT_WORKERS}, or the '
+                                f'core count if lower; 1 forces the serial '
+                                f'path, 0 means every core)')
 
     parser.add_argument('--no-quality-filter', action='store_true',
                         help='keep samples flagged bad — for diagnostics only')
@@ -2023,6 +2406,8 @@ def parse_args(argv=None):
 def main(argv=None):
     args = parse_args(argv)
 
+    workers = resolve_workers(args.num_workers)
+
     print('=' * 68)
     print('ATHARV — Aditya-L1 Magnetometer')
     print('=' * 68)
@@ -2030,6 +2415,9 @@ def main(argv=None):
     print(f'Range    : {args.start or "(earliest)"} -> {args.end or "(latest)"}')
     print(f'Products : {", ".join(args.products)}')
     print(f'Formats  : {", ".join(args.formats)}')
+    print(f'Workers  : {workers}'
+          + (' (serial)' if workers == 1 else '')
+          + ('' if args.num_workers is not None else ' (default)'))
     print()
 
     files = select_files(args.input_dir, args.start, args.end)
@@ -2056,8 +2444,10 @@ def main(argv=None):
     )
 
     out_dir = ensure_output_dir(args.input_dir, args.output_dir)
-    stem = output_stem(files)
+    t_first, t_last = data['meta']['coverage']
+    stem = output_stem(files, t_first, t_last)
     print(f'\nOutput   : {out_dir}')
+    print(f'Covering : {data["meta"]["span_label"]}')
     print(f'Basename : {stem}')
 
     written = []

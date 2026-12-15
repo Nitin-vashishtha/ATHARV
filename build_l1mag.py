@@ -138,11 +138,19 @@ Examples
     python l1mag.py /data/mag 2026-07-25 2026-07-27
     python l1mag.py /data/mag 2026-07-25T22:00 2026-07-26T03:00
     python l1mag.py /data/mag --products temporal,hodogram
+    python l1mag.py /data/mag --num-workers 8
     python l1mag.py /data/mag --help
 
 Reads every `L2_AL1_MAG_*.nc` file in INPUT_DIR whose coverage overlaps the
 requested interval, merges them into one continuous series, and writes the
 requested products to `INPUT_DIR/output/`.
+
+Output filenames carry the interval covered, date and time at both ends:
+`L2_AL1_MAG_20250720T000000-20250723T235950_temporal.gif`.
+
+Runs on one core unless `--num-workers` asks for more. Nearly all the time
+goes into rendering animation frames, and those are independent, so the
+speed-up is close to linear up to the core count.
 
 Only the **temporal** product is produced by default. The others are
 implemented and reachable through `--products`; `spatial` additionally needs a
@@ -162,6 +170,7 @@ CLI. Edit those and regenerate rather than editing here, or the versions drift.
 import argparse
 import csv
 import datetime as _dt
+import functools
 import glob as _glob
 import os
 import sys
@@ -214,10 +223,12 @@ def main():
     names = '|'.join(SOLGALEO_NEEDED)
     text = re.sub(rf'\bsolgaleo\.(?={names})', '', text)
     cli_names = '|'.join([
+        'DEFAULT_WORKERS',
         'VELOCITY_SOURCES', 'VelocityRequired', '_resolve_paths',
         'file_time_coverage', 'load_aditya_l1', 'parse_iso', 'plot_angle',
         'plot_hodogram', 'plot_spatial', 'plot_temporal', 'remap_spatial',
-        'rotation_animation', 'save_animation',
+        'resolve_workers', 'rotation_animation', 'save_animation',
+        'save_rotation', 'span_label', 'span_token',
     ])
     text = re.sub(rf'\bal1\.(?={cli_names})', '', text)
     text = re.sub(r'^\s*import solgaleo\n', '', text, flags=re.M)

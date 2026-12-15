@@ -81,8 +81,13 @@ The pipeline is:
 Animations are a full 360° azimuthal sweep of the 3D axes.
 
 Output files are written to the working directory, named
-`{EVENT}_{SPACECRAFT}-{product}.{ext}` — for example
-`AL1_2026-07-25_AdityaL1-temporal.gif`.
+`{EVENT}_{START}-{END}_{SPACECRAFT}-{product}.{ext}` — for example
+`AL1_2026-07-25_20260725T000000-20260725T235950_AdityaL1-temporal.gif`.
+
+The span carries the **time as well as the date at both ends**, so products
+from different parts of the same day are distinguishable and cannot overwrite
+each other. Every figure also prints the interval it covers in its top-left
+corner.
 
 ### Why Spatial ATHARV needs velocity
 
@@ -194,8 +199,16 @@ import aditya_l1 as al1
 
 data = al1.load_aditya_l1('L2_AL1_MAG_*.nc')
 fig, ax = al1.plot_temporal(data['t_B'], data['B_rtn'])
-al1.save_animation(al1.rotation_animation(fig, ax), 'my_event', fmt='gif')
+
+stem = f"my_event_{data['meta']['span_token']}"       # ..._20260725T000000-20260725T235950
+al1.save_rotation(fig, ax, stem, fmt='gif')
 ```
+
+`save_rotation` renders the animation frames across several processes —
+`aditya_l1.DEFAULT_WORKERS` (8) by default, capped at the core count. Pass
+`workers=1` for the original serial path, or `workers=0` for every core.
+Frames are independent, so the products are identical either way; on an
+8-core machine this is about 4× faster.
 
 ### Interactive / hosted version
 

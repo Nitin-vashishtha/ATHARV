@@ -12,18 +12,29 @@ Examples
     python l1mag.py /data/mag 2026-07-25 2026-07-27
     python l1mag.py /data/mag 2026-07-25T22:00 2026-07-26T03:00
     python l1mag.py /data/mag 2026-07-25 --formats gif,csv
+    python l1mag.py /data/mag --num-workers 8
 
 Reads every `L2_AL1_MAG_*.nc` file in INPUT_DIR whose coverage overlaps the
 requested interval, merges them into one continuous series, and writes the
 requested products to `INPUT_DIR/output/`.
 
+Output filenames carry the interval covered, date and time at both ends:
+`L2_AL1_MAG_20250720T000000-20250723T235950_temporal.gif`.
+
 Only the **temporal** product is produced by default.  The other three are
 implemented and reachable through `--products`; `spatial` additionally needs a
 solar wind velocity source, which the magnetometer cannot supply on its own.
+
+Animation frames are rendered on 8 processes by default (or the core count,
+if the machine has fewer).  Pass `--num-workers 1` for the original serial
+path.  Nearly all the time goes into rendering those frames, and they are
+independent, so the speed-up is close to linear until the fixed costs —
+loading, encoding — start to dominate.
 """
 
 import argparse
 import csv
+import functools
 import os
 import sys
 import warnings
@@ -105,24 +116,33 @@ def select_files(input_dir, t_start, t_end, verbose=True):
     return selected
 
 
-def output_stem(files):
+def output_stem(files, t_first=None, t_last=None):
     """
-    Base name for outputs, derived from the contributing input files.
+    Base name for outputs, naming the interval the products actually cover.
 
-    A single input keeps its full stem.  Several inputs collapse to a dated
-    span, so the name still says which data went in:
+    The span carries the time as well as the date at both ends:
 
-        L2_AL1_MAG_20260725_V00.nc              -> L2_AL1_MAG_20260725_V00
-        L2_AL1_MAG_2026072{5,6,7}_V00.nc        -> L2_AL1_MAG_20260725-20260727
+        L2_AL1_MAG_20250720T000000-20250723T235950
+
+    A date alone was ambiguous — `python l1mag.py data 2025-07-20T00:00` and
+    `... 2025-07-20T06:00` produced the same filenames and silently
+    overwrote each other.  With the time in the name they cannot collide.
 
     Parameters
     ----------
     files : sequence of str
+        Contributing input files; used only when no times are supplied.
+    t_first, t_last : datetime, optional
+        First and last sample loaded.  Omit both to fall back to the dates in
+        the input filenames.
 
     Returns
     -------
     str
     """
+    if t_first is not None and t_last is not None:
+        return f'L2_AL1_MAG_{al1.span_token(t_first, t_last)}'
+
     stems = [os.path.splitext(os.path.basename(f))[0] for f in files]
     if len(stems) == 1:
         return stems[0]
@@ -255,6 +275,7 @@ def run_product(product, data, args, out_dir, stem):
 
     print(f'\n[{product}]')
 
+    workers = al1.resolve_workers(args.num_workers)
     fig, ax = build_figure(product, data, args)
     base = os.path.join(out_dir, f'{stem}_{product}')
 
@@ -274,10 +295,15 @@ def run_product(product, data, args, out_dir, stem):
         animation_formats = [f for f in ('gif', 'mp4') if f in args.formats]
         if animation_formats:
             fmt = 'both' if len(animation_formats) == 2 else animation_formats[0]
-            print(f'  rendering {360 // args.anim_step} frames...')
-            animation = al1.rotation_animation(fig, ax, step=args.anim_step)
-            written += al1.save_animation(animation, base, fmt=fmt,
-                                          fps=args.fps, dpi=args.dpi // 2)
+            frames = 360 // args.anim_step
+            print(f'  rendering {frames} frames'
+                  + (f' on {workers} workers...' if workers > 1 else '...'))
+            written += al1.save_rotation(
+                fig, ax, base, fmt=fmt, fps=args.fps, dpi=args.dpi // 2,
+                step=args.anim_step, workers=workers,
+                # Only used where a worker cannot inherit the parent's figure.
+                rebuild=functools.partial(build_figure, product, data, args),
+            )
 
     plt.close(fig)
     return written
@@ -298,6 +324,7 @@ def parse_args(argv=None):
             '  python l1mag.py /data/mag 2026-07-25 2026-07-27\n'
             '  python l1mag.py /data/mag 2026-07-25T22:00 2026-07-26T03:00\n'
             '  python l1mag.py /data/mag --products temporal,hodogram\n'
+            '  python l1mag.py /data/mag --num-workers 8\n'
         ),
     )
     parser.add_argument('input_dir',
@@ -343,6 +370,12 @@ def parse_args(argv=None):
                            help='animation frame rate (default: 20)')
     rendering.add_argument('--dpi', type=int, default=200,
                            help='still-image resolution (default: 200)')
+    rendering.add_argument('--num-workers', '--nproc', '-j', type=int,
+                           default=None, metavar='N',
+                           help=f'render animation frames on N processes '
+                                f'(default: {al1.DEFAULT_WORKERS}, or the '
+                                f'core count if lower; 1 forces the serial '
+                                f'path, 0 means every core)')
 
     parser.add_argument('--no-quality-filter', action='store_true',
                         help='keep samples flagged bad — for diagnostics only')
@@ -385,6 +418,8 @@ def parse_args(argv=None):
 def main(argv=None):
     args = parse_args(argv)
 
+    workers = al1.resolve_workers(args.num_workers)
+
     print('=' * 68)
     print('ATHARV — Aditya-L1 Magnetometer')
     print('=' * 68)
@@ -392,6 +427,9 @@ def main(argv=None):
     print(f'Range    : {args.start or "(earliest)"} -> {args.end or "(latest)"}')
     print(f'Products : {", ".join(args.products)}')
     print(f'Formats  : {", ".join(args.formats)}')
+    print(f'Workers  : {workers}'
+          + (' (serial)' if workers == 1 else '')
+          + ('' if args.num_workers is not None else ' (default)'))
     print()
 
     files = select_files(args.input_dir, args.start, args.end)
@@ -418,8 +456,10 @@ def main(argv=None):
     )
 
     out_dir = ensure_output_dir(args.input_dir, args.output_dir)
-    stem = output_stem(files)
+    t_first, t_last = data['meta']['coverage']
+    stem = output_stem(files, t_first, t_last)
     print(f'\nOutput   : {out_dir}')
+    print(f'Covering : {data["meta"]["span_label"]}')
     print(f'Basename : {stem}')
 
     written = []
